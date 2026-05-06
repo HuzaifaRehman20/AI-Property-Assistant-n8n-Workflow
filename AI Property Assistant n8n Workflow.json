@@ -1,0 +1,774 @@
+{
+  "name": "AI Property Assistant n8n Workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "property-chat",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "97192807-90d1-42dd-b425-9750666398df",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1472,
+        240
+      ],
+      "webhookId": "property-chat-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\n\nif (!staticData.conversationState) {\n  staticData.conversationState = {\n    property_type: null,\n    min_price: null,\n    max_price: null,\n    city: null,\n    state: null,\n    availability: null,\n    bedrooms: null\n  };\n}\n\nif (!staticData.cityCache) {\n  staticData.cityCache = {};\n}\n\nconst body = $input.first().json.body || $input.first().json;\nconst userMessage = body.message || body.text || '';\n\nreturn [{\n  json: {\n    userMessage,\n    currentState: staticData.conversationState,\n    cityCache: staticData.cityCache\n  }\n}];"
+      },
+      "id": "95d9a1ce-9c8a-4c2f-a7bd-079fb3c0faf4",
+      "name": "Load Static Data & State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1216,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Parse AI Agent output & update Static Data\n// ============================================================\nconst staticData = $getWorkflowStaticData('global');\n\n// Get the AI Agent output - try multiple possible field locations\nconst inputData = $input.first().json;\n\n// AI Agent in n8n outputs to 'output' field\nlet aiRawResponse = inputData.output \n  || inputData.text \n  || inputData.message?.content \n  || inputData.response\n  || '';\n\nconsole.log('Raw AI response:', aiRawResponse);\n\n// Clean up the response - remove markdown fences if present\nlet cleaned = aiRawResponse\n  .replace(/```json/gi, '')\n  .replace(/```/g, '')\n  .trim();\n\n// Try to extract JSON if there's text around it\nconst jsonMatch = cleaned.match(/\\{[\\s\\S]*\\}/);\nif (jsonMatch) {\n  cleaned = jsonMatch[0];\n}\n\nlet parsed;\ntry {\n  parsed = JSON.parse(cleaned);\n} catch(e) {\n  // Fallback - don't fail the workflow\n  console.log('Parse error:', e.message, 'Raw:', cleaned);\n  parsed = {\n    intent: 'PROPERTY_SEARCH',\n    updatedState: staticData.conversationState || {},\n    readyToSearch: false,\n    missingFields: ['property_type'],\n    clarificationQuestion: \"I'd love to help! What type of property are you looking for? (Apartment, Studio, Villa, etc.)\"\n  };\n}\n\n// Merge updated state - never overwrite existing values with null\nconst existing = staticData.conversationState || {\n  property_type: null,\n  min_price: null,\n  max_price: null,\n  city: null,\n  state: null,\n  availability: null,\n  bedrooms: null\n};\n\nconst updated = parsed.updatedState || {};\n\nconst merged = {\n  property_type: updated.property_type ?? existing.property_type,\n  min_price:     updated.min_price     ?? existing.min_price,\n  max_price:     updated.max_price     ?? existing.max_price,\n  city:          updated.city          ?? existing.city,\n  state:         updated.state         ?? existing.state,\n  availability:  updated.availability  ?? existing.availability,\n  bedrooms:      updated.bedrooms      ?? existing.bedrooms\n};\n\n// Save back to static data\nstaticData.conversationState = merged;\n\nreturn [{\n  json: {\n    intent: parsed.intent || 'PROPERTY_SEARCH',\n    state: merged,\n    readyToSearch: parsed.readyToSearch || false,\n    missingFields: parsed.missingFields || [],\n    clarificationQuestion: parsed.clarificationQuestion || '',\n    userMessage: inputData.userMessage || ''\n  }\n}];"
+      },
+      "id": "e3296e18-0d57-490a-b1f1-bbccb41b7818",
+      "name": "Parse AI & Update Static State",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -624,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "weather-condition",
+              "leftValue": "={{ $json.intent }}",
+              "rightValue": "WEATHER_QUERY",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "fe481c8c-fb6f-4023-9c06-da6f9eaf988b",
+      "name": "Route: Weather or Property?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -416,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Geocode city to lat/lon using Open-Meteo Geocoding API\n// then pass to weather node\n// ============================================================\nconst state = $input.first().json.state;\nconst city = state.city || 'New York';\n\n// We'll use the Open-Meteo geocoding endpoint\nreturn [{\n  json: {\n    ...($input.first().json),\n    cityForWeather: city\n  }\n}];"
+      },
+      "id": "51af8805-a527-4ec4-a990-ba4c5db761de",
+      "name": "Prep Weather City",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -224,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://geocoding-api.open-meteo.com/v1/search",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.cityForWeather }}"
+            },
+            {
+              "name": "count",
+              "value": "1"
+            },
+            {
+              "name": "language",
+              "value": "en"
+            },
+            {
+              "name": "format",
+              "value": "json"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c1ca3673-5be6-43fe-a8c8-2a68ff984ef0",
+      "name": "Geocode City",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        -16,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Merge geocode result with weather fetch\n// ============================================================\nconst geoResult = $input.first().json;\nconst lat = geoResult.results?.[0]?.latitude || 40.7128;\nconst lon = geoResult.results?.[0]?.longitude || -74.0060;\n\nreturn [{\n  json: {\n    weatherLat: lat,\n    weatherLon: lon,\n    cityForWeather: geoResult.results?.[0]?.name || 'New York'\n  }\n}];"
+      },
+      "id": "57ad2661-0ec9-40a8-a585-bcbe2976a810",
+      "name": "Extract Lat/Lon",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "ready-condition",
+              "leftValue": "={{ $json.readyToSearch }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2c2e8396-0dd2-4bdd-85fb-1b7327af8435",
+      "name": "Ready to Search DB?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -208,
+        416
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// CACHE CHECK: Does a cache entry exist for this city?\n// ============================================================\nconst staticData = $getWorkflowStaticData('global');\nconst state = $input.first().json.state;\nconst cityKey = (state.city || '').toLowerCase().replace(/\\s+/g, '_');\nconst propertyType = state.property_type;\n\n// Cache key combines city + property_type for precision\nconst cacheKey = `${cityKey}__${(propertyType || '').toLowerCase()}`;\n\nconst cached = staticData.cityCache?.[cacheKey];\nconst cacheAge = cached ? (Date.now() - cached.timestamp) : Infinity;\nconst CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache TTL\n\nconst cacheHit = cached && cacheAge < CACHE_TTL_MS;\n\nreturn [{\n  json: {\n    ...($input.first().json),\n    cacheKey,\n    cacheHit,\n    cachedResults: cacheHit ? cached.results : null\n  }\n}];"
+      },
+      "id": "26cfdede-bec8-4f61-bd41-07a3e42fe1ff",
+      "name": "Cache Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        48,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cache-hit-condition",
+              "leftValue": "={{ $json.cacheHit }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d2d5c4b1-3923-4d45-8d8d-790b9a5a7c1c",
+      "name": "Cache Hit or Miss?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        224,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// BUILD SUPABASE QUERY from current state\n// ============================================================\nconst state = $input.first().json.state;\n\n// Build filters object for Supabase\nconst filters = {\n  property_type: state.property_type,\n  city: state.city,\n  min_price: state.min_price,\n  max_price: state.max_price,\n  bedrooms: state.bedrooms,\n  availability: state.availability !== null ? state.availability : true\n};\n\nreturn [{ json: { ...($input.first().json), filters } }];"
+      },
+      "id": "a879c1f6-d201-400f-b3ed-c61be6f64492",
+      "name": "Build DB Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT *\nFROM properties\nWHERE\n  property_type = '{{ $json.filters.property_type }}'\n  {{ $json.filters.city ? \"AND LOWER(city) = '\" + $json.filters.city.toLowerCase() + \"'\" : '' }}\n  {{ $json.filters.min_price ? 'AND price >= ' + $json.filters.min_price : '' }}\n  {{ $json.filters.max_price ? 'AND price <= ' + $json.filters.max_price : '' }}\n  {{ $json.filters.bedrooms ? 'AND bedrooms >= ' + $json.filters.bedrooms : '' }}\n  AND availability = {{ $json.filters.availability }}\nORDER BY price ASC\nLIMIT 3;",
+        "options": {}
+      },
+      "id": "37702dac-ccd7-438a-aef6-b401c26dc715",
+      "name": "Query Supabase DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        672,
+        464
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "3aGdZkCJLBcNa0oa",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\n\n// Get cacheKey from Cache Check node\nconst cacheCheckData = $('Cache Check').item.json;\nconst cacheKey = cacheCheckData.cacheKey;\n\n// Collect all results from Supabase\nconst results = $input.all().map(item => item.json);\n\n// Store in cache\nif (!staticData.cityCache) staticData.cityCache = {};\nstaticData.cityCache[cacheKey] = {\n  results,\n  timestamp: Date.now()\n};\n\n// Pass results forward with state\nreturn [{\n  json: {\n    properties: results,\n    fromCache: false,\n    state: cacheCheckData.state\n  }\n}];"
+      },
+      "id": "d473f26e-62b0-48b1-aeed-177420b082bb",
+      "name": "Store Results in Cache",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Filter cached results by price range if applicable\n// (Cache has all results for city+type; filter by new price)\n// ============================================================\nconst state = $('cache-check').item.json.state;\nconst cachedResults = $('cache-check').item.json.cachedResults || [];\n\nlet filtered = cachedResults;\n\nif (state.min_price) {\n  filtered = filtered.filter(r => r.price >= state.min_price);\n}\nif (state.max_price) {\n  filtered = filtered.filter(r => r.price <= state.max_price);\n}\nif (state.bedrooms) {\n  filtered = filtered.filter(r => r.bedrooms >= state.bedrooms);\n}\n\n// Take top 3\nfiltered = filtered.slice(0, 3);\n\nreturn filtered.map(r => ({ json: r }));"
+      },
+      "id": "73e80959-4015-4d47-befa-e7fc3e568b63",
+      "name": "Filter Cache Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst properties = input.properties || [];\nconst state = input.state || $('Cache Check').item.json.state;\nconst fromCache = input.fromCache || false;\n\nreturn [{\n  json: {\n    properties,\n    state,\n    fromCache,\n    count: properties.length\n  }\n}];"
+      },
+      "id": "76446678-ebc8-4bb3-82e6-b01049dffa14",
+      "name": "Merge Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1104,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\n\n// AI Agent nodes output to 'output' field in n8n\nconst reply = input.output \n  || input.reply\n  || input.text\n  || input.message?.content\n  || 'Sorry, I encountered an issue. Please try again.';\n\nreturn [{\n  json: {\n    reply,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "df2a610f-28bc-4a6c-9ed6-3554dc23e21f",
+      "name": "Final Response Formatter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1712,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ reply: $json.reply, timestamp: $json.timestamp }) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "3b4f0d44-2822-4faa-aca7-39d34acb06f1",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1952,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=The weather data for {{ $('Geocode City').item.json.results[0].name }} is:\nTemperature: {{ $json.current.temperature_2m }}°F\nFeels like: {{ $json.current.apparent_temperature }}°F  \nWind speed: {{ $json.current.windspeed_10m }} km/h\nWeather code: {{ $json.current.weathercode }}\n\nWrite a friendly weather update for this city. Then remind the user you can continue their property search for a {{ $('Parse AI & Update Static State').item.json.state.property_type }} in {{ $('Parse AI & Update Static State').item.json.state.city }}.",
+        "options": {
+          "systemMessage": "You are a friendly real estate assistant. Format weather data into a warm, conversational response. Weather codes: 0=Clear sky, 1-3=Partly cloudy, 45-48=Foggy, 51-67=Rainy, 71-77=Snowy, 80-82=Rain showers, 95=Thunderstorm. Always end by reminding the user about their property search."
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        656,
+        -144
+      ],
+      "id": "90dde629-4ee5-40cf-993c-6695ec154c9a",
+      "name": "AI Agent1"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.userMessage }}\n\nCurrent conversation state: {{ JSON.stringify($json.currentState) }}",
+        "options": {
+          "systemMessage": "You are an AI Property Assistant. Extract entities from the user message and determine intent.\n\nINTENT RULES:\n- WEATHER_QUERY: user asks about weather, temperature, climate, rain, hot, cold, \"is it warm\", \"what's the weather\"\n- PROPERTY_SEARCH: user asks about apartments, studios, villas, rent, buy, budget, bedrooms, amenities\n- If ambiguous (e.g. \"warm apartment\"), always use PROPERTY_SEARCH\n\nSTATE EXTRACTION RULES:\n- Extract: property_type (must be one of: Apartment, Villa, Studio, House, Condo), min_price (number), max_price (number), city (string), state (string), availability (boolean), bedrooms (number)\n- NEVER overwrite an existing field with null - only update fields the user explicitly mentions\n- If user says \"Studios instead\", update property_type to Studio\n- If user mentions a new city, update city\n- readyToSearch = true ONLY when property_type is present AND at least one of (city OR price range) exists\n\nALWAYS return ONLY valid JSON, no markdown, no extra text:\n\nFor PROPERTY_SEARCH:\n{\n  \"intent\": \"PROPERTY_SEARCH\",\n  \"updatedState\": {\n    \"property_type\": \"Apartment\",\n    \"city\": null,\n    \"min_price\": null,\n    \"max_price\": null,\n    \"state\": null,\n    \"availability\": null,\n    \"bedrooms\": null\n  },\n  \"readyToSearch\": false,\n  \"missingFields\": [\"city\"],\n  \"clarificationQuestion\": \"Which city are you looking in?\"\n}\n\nFor WEATHER_QUERY:\n{\n  \"intent\": \"WEATHER_QUERY\",\n  \"updatedState\": {\n    \"property_type\": null,\n    \"city\": \"New York\",\n    \"min_price\": null,\n    \"max_price\": null,\n    \"state\": null,\n    \"availability\": null,\n    \"bedrooms\": null\n  },\n  \"readyToSearch\": false,\n  \"missingFields\": [],\n  \"clarificationQuestion\": \"\"\n}\n\nIMPORTANT: For WEATHER_QUERY, always extract the city from the message or use the city from current conversation state."
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        -976,
+        240
+      ],
+      "id": "69519080-8e6b-417b-9aea-cb44fda44d6e",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Format these property search results into a friendly response:\n\nProperties found: {{ JSON.stringify($json.properties) }}\nCity searched: {{ $json.state.city }}\nProperty type: {{ $json.state.property_type }}\nPrice range: {{ $json.state.min_price ? '$' + $json.state.min_price + ' - $' + $json.state.max_price : 'Any' }}\nResults from cache: {{ $json.fromCache }}\nTotal found: {{ $json.count }}",
+        "options": {
+          "systemMessage": "You are a friendly real estate assistant. Present property results warmly and conversationally. \n\nRules:\n- Start with \"Great news! I found X properties...\" if results exist\n- List each property with price, bedrooms, city, amenities\n- Format prices with $ and commas e.g. $6,000/mo\n- If fromCache is true, mention \"⚡ (from cache)\" \n- If 0 results, apologize and suggest broadening the search\n- End by asking if they want to refine the search"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        1248,
+        384
+      ],
+      "id": "7448777a-59a3-4d2a-b968-8abfef57bb99",
+      "name": "AI Agent2"
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        1248,
+        592
+      ],
+      "id": "fa9ba672-d7ce-422f-9331-76222eabf413",
+      "name": "Format Property Response",
+      "credentials": {
+        "groqApi": {
+          "id": "gZGsiaiHYZFR2vLI",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        656,
+        64
+      ],
+      "id": "7a3c4080-4208-48b4-90d4-5e26f35c37df",
+      "name": "Format Weather Response",
+      "credentials": {
+        "groqApi": {
+          "id": "gZGsiaiHYZFR2vLI",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -976,
+        432
+      ],
+      "id": "576a9fbf-005f-41f0-b4d3-0630ce429252",
+      "name": "AI Router & Entity Extractor",
+      "credentials": {
+        "groqApi": {
+          "id": "gZGsiaiHYZFR2vLI",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://api.open-meteo.com/v1/forecast",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "latitude",
+              "value": "={{ $json.weatherLat }}"
+            },
+            {
+              "name": "longitude",
+              "value": "={{ $json.weatherLon }}"
+            },
+            {
+              "name": "current",
+              "value": "temperature_2m,weathercode,windspeed_10m,apparent_temperature"
+            },
+            {
+              "name": "temperature_unit",
+              "value": "fahrenheit"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f6af7bba-dfbb-4a33-8b92-ea7c9ddc5c31",
+      "name": "Weather API Call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        416,
+        -144
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load Static Data & State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI & Update Static State": {
+      "main": [
+        [
+          {
+            "node": "Route: Weather or Property?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route: Weather or Property?": {
+      "main": [
+        [
+          {
+            "node": "Prep Weather City",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ready to Search DB?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Weather City": {
+      "main": [
+        [
+          {
+            "node": "Geocode City",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Geocode City": {
+      "main": [
+        [
+          {
+            "node": "Extract Lat/Lon",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Lat/Lon": {
+      "main": [
+        [
+          {
+            "node": "Weather API Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready to Search DB?": {
+      "main": [
+        [
+          {
+            "node": "Cache Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Final Response Formatter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cache Check": {
+      "main": [
+        [
+          {
+            "node": "Cache Hit or Miss?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cache Hit or Miss?": {
+      "main": [
+        [
+          {
+            "node": "Filter Cache Results",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build DB Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build DB Query": {
+      "main": [
+        [
+          {
+            "node": "Query Supabase DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Supabase DB": {
+      "main": [
+        [
+          {
+            "node": "Store Results in Cache",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Results in Cache": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Cache Results": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Final Response Formatter": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Static Data & State": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Results": {
+      "main": [
+        [
+          {
+            "node": "AI Agent2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Parse AI & Update Static State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent1": {
+      "main": [
+        [
+          {
+            "node": "Final Response Formatter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent2": {
+      "main": [
+        [
+          {
+            "node": "Final Response Formatter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Property Response": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent2",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Weather Response": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Router & Entity Extractor": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Weather API Call": {
+      "main": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "80b5bb53-30b0-4fab-906a-8e80f3424de1",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "2548423a152cbec52f6dc13f962754dc3292499a3335ed15dd25523b6de21886"
+  },
+  "id": "qc3rARON96t5D4Zp",
+  "tags": [
+    {
+      "updatedAt": "2026-03-11T12:31:40.476Z",
+      "createdAt": "2026-03-11T12:31:40.476Z",
+      "id": "8idHhTdPluG4Folt",
+      "name": "AI Property Assistant"
+    }
+  ]
+}
